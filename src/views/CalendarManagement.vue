@@ -304,10 +304,10 @@
         </template>
       </div>
 
-        <!-- Standard Week Exemptions -->
+        <!-- Work Arrangements (standard-week exemptions + CMP rest days, per section) -->
         <div class="cm-card">
           <div class="cm-card-header">
-            <h3 class="cm-card-title">Standard Week Exemptions</h3>
+            <h3 class="cm-card-title">Work Arrangements</h3>
             <VBtn size="x-small" variant="tonal" color="indigo" prepend-icon="mdi-plus" @click="openSectionEntryCreateDialog()">
               Section
             </VBtn>

@@ -78,7 +78,8 @@ interface AttendanceDay {
   is_suspension: boolean;
   suspension_label: string | null;
   // Schedule fields returned by the backend
-  is_rest_day: boolean;
+  is_rest_day: boolean;   // CMP rest day — Friday by default, per section/employee rule otherwise
+  rest_day_dow?: number;  // ISO weekday of this employee's CMP rest day (1 = Mon … 5 = Fri)
   is_contract_break: boolean;
   contract_break_label: string | null;
   contract_break_resumption: string | null;
@@ -2070,7 +2071,7 @@ onUnmounted(() => {
                         <td />
                       </template>
 
-                      <!-- ── Compressed Friday (Rest Day) ── -->
+                      <!-- ── Compressed-week Rest Day (Fri by default, or per rest-day rule) ── -->
                       <template v-else-if="item.row.is_rest_day">
                         <td
                           colspan="5"

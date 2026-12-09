@@ -15,7 +15,7 @@
           <div class="flex-grow-1 min-w-0">
             <div class="text-body-1 font-weight-medium text-truncate">{{ entry.section_name }}</div>
             <div class="text-caption text-medium-emphasis">
-              {{ entry.division_name ?? '—' }} · Standard week exemptions
+              {{ entry.division_name ?? '—' }} · Work arrangements
             </div>
           </div>
           <VBtn icon variant="text" size="small" @click="emit('update:modelValue', false)">
@@ -25,17 +25,20 @@
 
         <VTabs v-model="tab" color="indigo" density="compact" class="mt-4">
           <VTab value="batches" prepend-icon="mdi-calendar-clock-outline">
-            Batches
+            Standard Week Batches
             <VChip v-if="tab === 'batches'" size="x-small" class="ml-2" variant="tonal">{{ meta.total }}</VChip>
           </VTab>
           <VTab value="individuals" prepend-icon="mdi-account-clock">
-            Individuals
+            Standard Week Individuals
             <VChip v-if="tab === 'individuals'" size="x-small" class="ml-2" variant="tonal">{{ meta.total }}</VChip>
+          </VTab>
+          <VTab value="rest_day" prepend-icon="mdi-calendar-weekend-outline">
+            Rest Day
           </VTab>
         </VTabs>
 
         <!-- ── Filters ─────────────────────────────────────────────────── -->
-        <div class="sws-filters mt-3">
+        <div v-if="tab !== 'rest_day'" class="sws-filters mt-3">
           <div class="sws-year">
             <VBtn icon="mdi-chevron-left" size="x-small" variant="text" @click="filterYear--" />
             <span class="text-body-2 font-weight-medium">{{ filterYear }}</span>
@@ -76,7 +79,15 @@
 
       <!-- ── List ─────────────────────────────────────────────────────── -->
       <VCardText class="pa-4" style="min-height: 320px;">
-        <VSkeletonLoader v-if="listLoading" type="list-item-two-line, list-item-two-line, list-item-two-line" />
+        <!-- Rest day (compressed-week day off) — section default + employee overrides -->
+        <RestDayRulesPanel
+          v-if="tab === 'rest_day'"
+          :section-id="entry.section_id"
+          @changed="emit('changed')"
+          @notify="(m, c) => emit('notify', m, c)"
+        />
+
+        <VSkeletonLoader v-else-if="listLoading" type="list-item-two-line, list-item-two-line, list-item-two-line" />
 
         <div v-else-if="isEmpty" class="sws-empty">
           <VIcon :icon="tab === 'batches' ? 'mdi-calendar-blank-outline' : 'mdi-account-off-outline'" size="32" class="text-medium-emphasis mb-2" />
@@ -161,10 +172,10 @@
         </template>
       </VCardText>
 
-      <VDivider />
+      <VDivider v-if="tab !== 'rest_day'" />
 
       <!-- ── Pagination ───────────────────────────────────────────────── -->
-      <VCardActions class="pa-3 d-flex justify-space-between align-center flex-wrap gap-2">
+      <VCardActions v-if="tab !== 'rest_day'" class="pa-3 d-flex justify-space-between align-center flex-wrap gap-2">
         <span class="text-caption text-medium-emphasis">
           {{ meta.total ? `Showing ${rangeStart}–${rangeEnd} of ${meta.total}` : '' }}
         </span>
@@ -488,6 +499,7 @@
 
 <script setup lang="ts">
 import StandardWeekSelector from '@/components/payroll/StandardWeekSelector.vue'
+import RestDayRulesPanel from '@/components/payroll/RestDayRulesPanel.vue'
 import {
   formatDisplayDate,
   usePayrollCalendar,
@@ -536,7 +548,7 @@ const MAX_WEEK_CHIPS = 5
 // ---------------------------------------------------------------------------
 // Filters + list state
 // ---------------------------------------------------------------------------
-const tab         = ref<'batches' | 'individuals'>('batches')
+const tab         = ref<'batches' | 'individuals' | 'rest_day'>('batches')
 const filterYear  = ref(props.initialYear)
 const filterMonth = ref<number | null>(props.initialMonth)
 const search      = ref('')
@@ -562,7 +574,7 @@ const rangeEnd   = computed(() => Math.min(meta.value.current_page * meta.value.
 
 let requestSeq = 0
 async function loadList() {
-  if (!props.entry) return
+  if (!props.entry || tab.value === 'rest_day') return // Rest Day tab loads its own data
   const seq = ++requestSeq
   listLoading.value = true
 
