@@ -78,8 +78,8 @@ interface AttendanceDay {
   is_suspension: boolean;
   suspension_label: string | null;
   // Schedule fields returned by the backend
-  is_rest_day: boolean;   // CMP rest day — Friday by default, per section/employee rule otherwise
-  rest_day_dow?: number;  // ISO weekday of this employee's CMP rest day (1 = Mon … 5 = Fri)
+  is_rest_day: boolean; // CMP rest day — Friday by default, per section/employee rule otherwise
+  rest_day_dow?: number; // ISO weekday of this employee's CMP rest day (1 = Mon … 5 = Fri)
   is_contract_break: boolean;
   contract_break_label: string | null;
   contract_break_resumption: string | null;
@@ -95,6 +95,9 @@ interface AttendanceDay {
   rpo_excused_value: number; //1=full day, 0.5=half day
   has_missing_punches: boolean;
   missing_punch_slots: string[];
+  is_welness_day: boolean;
+  wellness_entry: WellnessEntry | null;
+  is_wellness_day_excused: boolean;
 }
 
 interface PassSlipEntry {
@@ -135,6 +138,7 @@ interface DtrData {
   total_late_hours: number;
   total_absent_days: number;
   total_rpo_excused_days: number;
+  total_wellness_excused_days: number;
   total_undertime_minutes: number;
   total_undertime_hours: number;
   regdays: number;
@@ -185,6 +189,15 @@ interface RpoEntry {
   rpo_number: string | null;
   remarks: string | null;
   day_type: "whole" | "half_am" | "half_pm";
+  date_from: string;
+  date_to: string;
+  date_from_label: string;
+  date_to_label: string;
+}
+
+interface WellnessEntry {
+  id: number;
+  days: number;
   date_from: string;
   date_to: string;
   date_from_label: string;
@@ -895,6 +908,7 @@ function getRowClass(row: AttendanceRow): string {
   if (row.is_rest_day) return "dtr-row--fri-cmp";
   if (row.isSunday) return "dtr-row--sunday";
   if (row.isSaturday) return "dtr-row--saturday";
+  if (row.is_wellness_leave) return "dtr-row--wellness";
   if (row.is_rpo_excused) return "dtr-row--rpo";
   if (
     halfCoveredByRpo(row, "am") &&
@@ -1755,6 +1769,15 @@ onUnmounted(() => {
                   dtrData.total_rpo_excused_days
                 }}</strong>
               </div>
+              <div
+                v-if="dtrData.total_wellness_excused_days > 0"
+                class="text-caption text-medium-emphasis"
+              >
+                Wellness Leave:
+                <strong class="text-pink">{{
+                  dtrData.total_wellness_excused_days
+                }}</strong>
+              </div>
               <div class="text-caption text-medium-emphasis">
                 Late Hours:
                 <strong class="text-warning"
@@ -1865,6 +1888,10 @@ onUnmounted(() => {
               <div class="d-flex align-center gap-1">
                 <div class="dtr-legend dtr-legend--rpo" />
                 <span class="text-caption">RPO (Official Travel)</span>
+              </div>
+              <div class="d-flex align-center gap-1">
+                <div class="dtr-legend dtr-legend--wellness" />
+                <span class="text-caption">Wellness Leave</span>
               </div>
               <div class="d-flex align-center gap-1">
                 <div class="dtr-legend dtr-legend--fri-cmp" />
@@ -2119,6 +2146,19 @@ onUnmounted(() => {
                             }}</span>
                           </td>
                         </template>
+                        <template
+                          v-else-if="
+                            item.row.is_wellness_leave &&
+                            item.row.entry_count === 0
+                          "
+                        >
+                          <td
+                            colspan="5"
+                            class="text-center text-caption text-disabled"
+                          >
+                            Wellness Leave
+                          </td>
+                        </template>
                         <template v-else>
                           <!-- AM half -->
                           <td
@@ -2271,6 +2311,53 @@ onUnmounted(() => {
                             >
                               Present
                             </VChip>
+                            <VTooltip
+                              v-if="item.row.is_wellness_leave"
+                              location="top"
+                              max-width="300"
+                              content-class="pass-slip-tooltip"
+                            >
+                              <template #activator="{ props }">
+                                <VChip
+                                  v-bind="props"
+                                  color="pink"
+                                  size="x-small"
+                                  variant="tonal"
+                                  label
+                                >
+                                  <VIcon start size="12">mdi-heart-pulse</VIcon>
+                                  Wellness Leave
+                                </VChip>
+                              </template>
+                              <template v-if="item.row.wellness_entry">
+                                <div>
+                                  {{ item.row.wellness_entry.date_from_label }}
+                                  <template
+                                    v-if="
+                                      item.row.wellness_entry.date_from !==
+                                      item.row.wellness_entry.date_to
+                                    "
+                                  >
+                                    –
+                                    {{ item.row.wellness_entry.date_to_label }}
+                                  </template>
+                                </div>
+                                <div class="text-caption">
+                                  {{ item.row.wellness_entry.days }} working
+                                  day{{
+                                    item.row.wellness_entry.days === 1
+                                      ? ""
+                                      : "s"
+                                  }}
+                                </div>
+                              </template>
+                              <div
+                                v-if="item.row.is_wellness_excused"
+                                class="text-caption mt-1"
+                              >
+                                Excused — no absence, late or undertime
+                              </div>
+                            </VTooltip>
                             <VTooltip
                               v-if="item.row.has_rpo"
                               location="top"
@@ -2997,5 +3084,11 @@ onUnmounted(() => {
 }
 .dtr-cell--rpo {
   background: rgba(63, 81, 181, 0.08);
+}
+.dtr-row--wellness {
+  background: rgba(216, 27, 96, 0.14);
+}
+.dtr-legend--wellness {
+  background: rgba(216, 27, 96, 0.4);
 }
 </style>
