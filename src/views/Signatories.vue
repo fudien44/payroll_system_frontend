@@ -120,7 +120,7 @@ const formBaseName = computed(() => {
 })
 
 const namePreview = computed(() => {
-  const prefix = (form.value.name_prefix ?? '').trim()
+  const prefix = (form.value.name_prefix ?? '').trim().toUpperCase() // documents print it in capitals
   return [prefix, formBaseName.value].filter(Boolean).join(' ')
 })
 
