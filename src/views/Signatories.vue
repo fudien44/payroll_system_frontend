@@ -17,7 +17,10 @@ interface RegularEmployee {
 interface Signatory {
   id:        number
   emp_id:    number
-  name:      string
+  name:      string        // as printed on documents (includes the title before the name)
+  base_name?: string       // without the title before the name
+  name_prefix?: string | null
+  title_name?: string
   position:  string
   role:      'certified_by' | 'approved_by'
   is_active: boolean
@@ -36,8 +39,12 @@ const TABLE_HEADERS = [
   { title: 'Actions',  key: 'actions',   sortable: false, align: 'center' as const },
 ]
 
+// Common titles printed before a signatory's name — free text is also allowed.
+const NAME_PREFIX_OPTIONS = ['Dr.', 'Engr.', 'Atty.', 'Arch.', 'Prof.']
+
 const BLANK_FORM = () => ({
   emp_id:    null as number | null,
+  name_prefix: null as string | null,
   role:      'certified_by' as 'certified_by' | 'approved_by',
   is_active: true,
 })
@@ -103,8 +110,28 @@ const employeeOptions = computed(() =>
   }))
 )
 
+/* Name as it will print on payroll documents (title before name + name). */
+const formBaseName = computed(() => {
+  if (isEditing.value) {
+    const s = signatories.value.find(s => s.id === selectedId.value)
+    return s?.base_name ?? s?.name ?? ''
+  }
+  return employeeOptions.value.find(o => o.value === form.value.emp_id)?.title ?? ''
+})
+
+const namePreview = computed(() => {
+  const prefix = (form.value.name_prefix ?? '').trim()
+  return [prefix, formBaseName.value].filter(Boolean).join(' ')
+})
+
+/* Has "MD" in their post-nominals but no title before the name yet. */
+const suggestDr = computed(() =>
+  !(form.value.name_prefix ?? '').trim() && /(^|[\s,])MD([\s,.]|$)/i.test(formBaseName.value),
+)
+
 function initials(name: string) {
   return name
+    .replace(/^(Dr|Engr|Atty|Arch|Prof|Hon|Rev|Fr)\.?\s+/i, '')
     .split(' ')
     .filter(Boolean)
     .slice(0, 2)
@@ -252,7 +279,7 @@ function openEdit(item: Record<string, any>) {
   if (!s) return
   isEditing.value  = true
   selectedId.value = s.id
-  form.value = { emp_id: s.emp_id, role: s.role, is_active: s.is_active }
+  form.value = { emp_id: s.emp_id, name_prefix: s.name_prefix ?? null, role: s.role, is_active: s.is_active }
   formErrors.value = {}
   modalOpen.value  = true
 }
@@ -507,6 +534,43 @@ onMounted(async () => {
         <VCol v-if="isEditing" cols="12">
           <VAlert type="info" variant="tonal" density="compact" icon="mdi-information-outline" class="mt-1">
             <span class="text-body-2">Employee cannot be changed. Delete and re-add to reassign.</span>
+          </VAlert>
+        </VCol>
+
+        <!-- ── Title before name ── -->
+        <VCol cols="12" class="mt-3">
+          <p class="text-caption text-medium-emphasis font-weight-medium text-uppercase mb-0">Name on documents</p>
+          <VDivider class="mt-1 mb-3" />
+        </VCol>
+
+        <VCol cols="12" sm="5">
+          <VCombobox
+            v-model="form.name_prefix"
+            :items="NAME_PREFIX_OPTIONS"
+            label="Title before name"
+            placeholder="None"
+            variant="outlined"
+            density="compact"
+            clearable
+            :error-messages="formErrors.name_prefix"
+            hint="Optional — e.g. Dr., Engr., Atty."
+            persistent-hint
+          />
+        </VCol>
+        <VCol cols="12" sm="7" class="d-flex align-center">
+          <div v-if="namePreview" class="text-body-2">
+            <div class="text-caption text-medium-emphasis">Prints as</div>
+            <strong>{{ namePreview }}</strong>
+          </div>
+        </VCol>
+        <VCol v-if="suggestDr" cols="12">
+          <VAlert type="info" variant="tonal" density="compact" icon="mdi-stethoscope">
+            <div class="d-flex align-center justify-space-between flex-wrap gap-2">
+              <span class="text-body-2">Has MD in their title. Add "Dr." before the name?</span>
+              <VBtn size="small" variant="text" color="info" @click="form.name_prefix = 'Dr.'">
+                Add Dr.
+              </VBtn>
+            </div>
           </VAlert>
         </VCol>
 
