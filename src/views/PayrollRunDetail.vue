@@ -1713,7 +1713,12 @@ onMounted(async () => {
           </VTab>
         </VTabs>
 
-        <div class="run-detail-grid">
+        <!-- Compact mode: finalized run on the Employees tab has nothing in the
+             right panel, so the summary cards go side by side across the top. -->
+        <div
+          class="run-detail-grid"
+          :class="{ 'run-detail-grid--compact': !isDraft && activeTab === 'employees' }"
+        >
           <!-- ── LEFT PANEL ── -->
           <div class="run-detail-sidebar">
             <!-- Run Summary -->
@@ -1793,13 +1798,13 @@ onMounted(async () => {
                 <div
                   v-for="c in run.charging_totals"
                   :key="c.label"
-                  class="d-flex justify-space-between align-start mb-2"
+                  class="d-flex justify-space-between align-start gap-3 mb-2"
                 >
-                  <div>
+                  <div style="min-width: 0">
                     <div class="text-body-2 font-weight-medium">{{ c.label || "—" }}</div>
                     <div class="text-caption text-medium-emphasis">{{ c.count }} employee(s)</div>
                   </div>
-                  <div class="text-right">
+                  <div class="text-right text-no-wrap">
                     <div class="text-body-2 font-weight-medium">{{ fmt(c.gross_earned) }}</div>
                     <div class="text-caption text-success">Net {{ fmt(c.net_pay) }}</div>
                   </div>
@@ -2250,6 +2255,7 @@ onMounted(async () => {
               class="d-flex align-center gap-2 mb-3"
             >
               <VCheckboxBtn
+                class="flex-grow-0"
                 :model-value="allRemoveChecked"
                 :indeterminate="someRemoveChecked"
                 density="compact"
@@ -2310,7 +2316,7 @@ onMounted(async () => {
             >
               <div class="d-flex align-center gap-2 mb-3">
                 <VIcon icon="mdi-domain" size="16" color="primary" />
-                <span class="text-body-1 font-weight-bold">{{
+                <span class="text-body-1 font-weight-bold text-no-wrap">{{
                   divGroup.division_name
                 }}</span>
                 <VDivider class="flex-grow-1" />
@@ -2342,38 +2348,43 @@ onMounted(async () => {
                       <tr
                         style="background: rgb(var(--v-theme-surface-variant))"
                       >
-                        <th v-if="isDraft" style="width: 36px"></th>
-                        <th class="text-left" style="min-width: 180px">
+                        <th v-if="isDraft" class="sticky-col sticky-check"></th>
+                        <th
+                          class="text-left sticky-col sticky-name"
+                          :class="{ 'sticky-name--draft': isDraft }"
+                          style="min-width: 230px"
+                        >
                           # Name
                         </th>
-                        <th class="text-left">ENGAS No.</th>
+                        <th class="text-left text-no-wrap">ENGAS No.</th>
                         <th class="text-right">Wage</th>
                         <th class="text-right">Premium</th>
-                        <th class="text-right">Absent Deduct</th>
-                        <th class="text-right">Late/UT Deduct</th>
-                        <th class="text-right">Gross Earned</th>
-                        <th class="text-right">EWT Tax</th>
+                        <th class="text-right text-no-wrap">Absent</th>
+                        <th class="text-right text-no-wrap">Late/UT</th>
+                        <th class="text-right">Gross</th>
+                        <th class="text-right">EWT</th>
                         <th class="text-right">PhilHealth</th>
-                        <th class="text-right">Pag-IBIG</th>
+                        <th class="text-right text-no-wrap">Pag-IBIG</th>
                         <th class="text-right">SSS</th>
-                        <th class="text-right">Total Deductions</th>
-                        <th class="text-right text-success">Net Pay</th>
+                        <th class="text-right text-no-wrap">Total Ded.</th>
+                        <th class="text-right text-success text-no-wrap">Net Pay</th>
                         <th class="text-left">Charging</th>
                         <th class="text-left">Remarks</th>
-                        <th class="text-center">Actions</th>
+                        <th v-if="isDraft" class="text-center">Actions</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr
                         v-for="(emp, idx) in secGroup.employees"
                         :key="emp.emp_id"
+                        :class="{ 'row-alt': idx % 2 !== 0 }"
                         :style="
                           idx % 2 === 0
                             ? ''
                             : 'background:rgba(var(--v-theme-surface-variant),0.08)'
                         "
                       >
-                        <td v-if="isDraft">
+                        <td v-if="isDraft" class="sticky-col sticky-check">
                           <VCheckboxBtn
                             :model-value="
                               selectedRemoveIds.includes(emp.emp_id)
@@ -2386,7 +2397,7 @@ onMounted(async () => {
                             "
                           />
                         </td>
-                        <td>
+                        <td class="sticky-col sticky-name" :class="{ 'sticky-name--draft': isDraft }">
                           <div class="d-flex align-center gap-2">
                             <span class="text-medium-emphasis text-caption">{{
                               idx + 1
@@ -2556,7 +2567,7 @@ onMounted(async () => {
                         >
                           {{ emp.remarks || "—" }}
                         </td>
-                        <td class="text-center">
+                        <td v-if="isDraft" class="text-center">
                           <div class="d-flex align-center justify-center gap-1">
                             <VBtn
                               v-if="isDraft"
@@ -2616,8 +2627,13 @@ onMounted(async () => {
                     </tbody>
                     <tfoot>
                       <tr style="background: rgba(var(--v-theme-primary), 0.06)">
-                      <td v-if="isDraft"></td>
-                      <td class="text-right text-caption font-weight-bold pr-2">Section Total</td>
+                      <td v-if="isDraft" class="sticky-col sticky-check sticky-foot"></td>
+                      <td
+                        class="text-right text-caption font-weight-bold pr-2 sticky-col sticky-name sticky-foot"
+                        :class="{ 'sticky-name--draft': isDraft }"
+                      >
+                        Section Total
+                      </td>
                       <td colspan="5"></td>
                       <td class="text-right text-caption font-weight-bold">
                         {{ fmt(secGroup.subtotal.gross) }}
@@ -2629,7 +2645,7 @@ onMounted(async () => {
                       <td class="text-right text-caption font-weight-bold text-success">
                         {{ fmt(secGroup.subtotal.net_pay) }}
                       </td>
-                      <td colspan="3"></td>
+                      <td :colspan="isDraft ? 3 : 2"></td>
                     </tr>
                     </tfoot>
                   </VTable>
@@ -3987,48 +4003,71 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+/* Cards side by side across the top, then the employee picker (draft) or
+   metadata, then the batch table — all full width. */
 .run-detail-grid {
-  display: grid;
-  grid-template-columns: 260px 1fr; /* sidebar width, then flexible main */
-  grid-template-rows: auto auto auto;
-  column-gap: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .run-detail-sidebar {
-  grid-column: 1;
-  grid-row: 1 / span 2;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+.run-detail-sidebar > .v-card {
+  margin-bottom: 0 !important;
 }
 
 .run-detail-main {
-  grid-column: 2;
-  grid-row: 1;
   display: flex;
   flex-direction: column;
 }
+.run-detail-main :deep(.v-card.mb-4) {
+  margin-bottom: 0 !important;
+}
+/* Finalized run on the Employees tab: nothing to show in the main panel */
+.run-detail-grid--compact .run-detail-main {
+  display: none;
+}
 
 .run-detail-table {
-  grid-column: 1 / -1; /* was: 2 — now spans both columns */
-  grid-row: 3; /* was: 2 — now sits below the sidebar's span */
-  margin-top: 20px;
+  margin-top: 4px;
   overflow-x: auto;
 }
 
-@media (max-width: 1200px) {
-  .run-detail-grid {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto auto auto;
-  }
-  .run-detail-sidebar {
-    grid-column: 1;
-    grid-row: 1;
-  }
-  .run-detail-main {
-    grid-column: 1;
-    grid-row: 2;
-  }
-  .run-detail-table {
-    grid-column: 1;
-    grid-row: 3;
-  }
+/* ── Sticky checkbox + name columns in the batch table ── */
+.sticky-col {
+  position: sticky;
+  z-index: 1;
+  background: rgb(var(--v-theme-surface));
 }
+thead .sticky-col {
+  z-index: 2;
+  background: rgb(var(--v-theme-surface-variant));
+}
+.row-alt > .sticky-col {
+  background-image: linear-gradient(rgba(var(--v-theme-surface-variant), 0.08), rgba(var(--v-theme-surface-variant), 0.08));
+}
+.sticky-foot {
+  background: rgb(var(--v-theme-surface));
+  background-image: linear-gradient(rgba(var(--v-theme-primary), 0.06), rgba(var(--v-theme-primary), 0.06));
+}
+.sticky-check {
+  left: 0;
+  width: 44px;
+  min-width: 44px;
+  max-width: 44px;
+  padding: 0 2px !important;
+}
+.sticky-name {
+  left: 0;
+  box-shadow: 1px 0 0 rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.sticky-name--draft {
+  left: 44px;
+}
+
 </style>

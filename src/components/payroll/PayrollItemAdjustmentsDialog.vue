@@ -9,6 +9,7 @@ import { defineEmits, defineProps, } from 'vue'
 ───────────────────────────────────────── */
 interface BatchItem {
   id:                      number
+  user_id?:                number | null
   emp_id:                  number
   emp_name:                string
   position:                string | null
@@ -775,6 +776,7 @@ function showAlert(type: AlertType, message: string) {
     :disabled="!row.type"
     :is-half-day="row.isHalfDay"
     :carry-over-range="carryOverRange"
+    :user-id="item?.user_id ?? null"
     :error-messages="rowErrors[row._uid]?.date || rowErrors[row._uid]?.date_to"
     @update:date="row.date = $event"
     @update:date-to="row.date_to = $event"

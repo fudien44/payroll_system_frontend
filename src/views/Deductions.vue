@@ -2,6 +2,7 @@
 import BaseAlert from "@/components/base/BaseAlert.vue";
 import BaseModal from "@/components/base/BaseModal.vue";
 import BaseTable from "@/components/base/BaseTable.vue";
+import GovIdImportDialog from "@/components/payroll/GovIdImportDialog.vue";
 import { ensurePhotosLoaded, getPhoto } from "@/composable/useEmployeePhotos";
 import axios from "@axios";
 import * as XLSX from "xlsx";
@@ -32,7 +33,11 @@ interface Employee {
   has_hrmis_wage: boolean;
   deductions: Deductions | null;
   wage_history_count?: number;
+  next_rate?: { effective_date: string; wage: number } | null;
+  gov_ids?: Record<GovIdKey, string | null>; // masked "•••• 1234"
 }
+
+type GovIdKey = "sss" | "pagibig" | "philhealth" | "tin";
 
 interface PayrollRun {
   id: number;
@@ -104,19 +109,45 @@ const TABLE_HEADERS = [
   },
   { title: "SSS", key: "sssDisp", sortable: false, align: "end" as const },
   {
-    title: "EWT Rate",
-    key: "ewtDisp",
-    sortable: false,
-    align: "center" as const,
-  },
-  { title: "Status", key: "status", sortable: true },
-  {
     title: "Actions",
     key: "actions",
     sortable: false,
     align: "center" as const,
   },
 ];
+
+/* Local-date helpers (avoid toISOString — it shifts to UTC in UTC+8) */
+const pad2 = (n: number) => String(n).padStart(2, "0");
+function todayStr(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function currentMonthStart(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-01`;
+}
+
+const MONTH_OPTIONS = MONTH_NAMES.map((title, i) => ({ title, value: i + 1 }));
+
+interface HistoryRow {
+  id: number;
+  wage: number | string;
+  premium_percent: number | string;
+  premium: number | string;
+  philhealth: number | string;
+  pag_ibig: number | string;
+  sss: number | string;
+  ewt_rate: number | string;
+  effective_date: string;
+}
+
+interface AffectedRun {
+  id: number;
+  payroll_no: string;
+  period_month: number;
+  period_year: number;
+  status: "draft" | "finalized";
+}
 
 const BLANK_FORM = (): Omit<Deductions, "premium" | "updated_at"> & {
   effective_date: string;
@@ -127,7 +158,7 @@ const BLANK_FORM = (): Omit<Deductions, "premium" | "updated_at"> & {
   pag_ibig: PAGIBIG_MIN,
   sss: SSS_MIN,
   ewt_rate: 5,
-  effective_date: new Date().toISOString().slice(0, 10), // NEW
+  effective_date: currentMonthStart(),
 });
 
 /* ─────────────────────────────────────────
@@ -142,14 +173,59 @@ const form = ref(BLANK_FORM());
 const formErrors = ref<
   Partial<Record<keyof Deductions | "effective_date", string>>
 >({});
-const filterStatus = ref<"All" | "Set" | "Not Set">("All");
+const filterStatus = ref<"All" | "Set" | "Not Set" | "No SG" | "Missing IDs">("All");
+const DEFAULT_EWT = 5;
+const FILTER_OPTIONS = [
+  { label: "All", value: "All", color: "primary", icon: "" },
+  { label: "Set", value: "Set", color: "success", icon: "mdi-check-circle-outline" },
+  { label: "Not Set", value: "Not Set", color: "warning", icon: "mdi-alert-circle-outline" },
+  { label: "Missing SG", value: "No SG", color: "error", icon: "mdi-alert-octagon-outline" },
+  { label: "Missing IDs", value: "Missing IDs", color: "error", icon: "mdi-card-account-details-outline" },
+] as const;
+
+/* ── Government IDs ── */
+const GOV_ID_FIELDS: { key: GovIdKey; label: string; placeholder: string; digits: number[] }[] = [
+  { key: "sss", label: "SSS No.", placeholder: "00-0000000-0", digits: [10] },
+  { key: "pagibig", label: "Pag-IBIG MID No.", placeholder: "0000-0000-0000", digits: [12] },
+  { key: "philhealth", label: "PhilHealth No.", placeholder: "00-000000000-0", digits: [12] },
+  { key: "tin", label: "TIN", placeholder: "000-000-000", digits: [9, 12] },
+];
+
+/** IDs needed for the contributions this employee actually pays (TIN not flagged). */
+function missingGovIds(e: Employee): string[] {
+  if (!e.deductions) return [];
+  const ids = e.gov_ids ?? ({} as Record<GovIdKey, string | null>);
+  const out: string[] = [];
+  if (Number(e.deductions.sss) > 0 && !ids.sss) out.push("SSS");
+  if (Number(e.deductions.pag_ibig) > 0 && !ids.pagibig) out.push("Pag-IBIG");
+  if (Number(e.deductions.philhealth) > 0 && !ids.philhealth) out.push("PhilHealth");
+  return out;
+}
+
+const importOpen = ref(false);
+const govForm = ref<Record<GovIdKey, string>>({ sss: "", pagibig: "", philhealth: "", tin: "" });
+const govOriginal = ref<Record<GovIdKey, string>>({ sss: "", pagibig: "", philhealth: "", tin: "" });
+const govLoading = ref(false);
+const govSaving = ref(false);
+const govErrors = ref<Partial<Record<GovIdKey, string>>>({});
+const govDirty = computed(() =>
+  GOV_ID_FIELDS.some(
+    (f) => (govForm.value[f.key] ?? "").replace(/\D/g, "") !== (govOriginal.value[f.key] ?? "").replace(/\D/g, ""),
+  ),
+);
+const TABLE_FILTER_KEYS = ["name", "position", "salary_grade", "wageDisp"];
 const isEditing = ref(false);
 const sssOptIn = ref(false);
 const philhealthOptIn = ref(false);
 
-const historyRows = ref<any[]>([]);
+const historyRows = ref<HistoryRow[]>([]);
 const historyLoading = ref(false);
 const editingHistoryId = ref<number | null>(null); // null = "add new entry" mode
+const editingOriginalRow = ref<HistoryRow | null>(null); // row as it was before editing
+const affectedRuns = ref<AffectedRun[]>([]);
+const affectedLoading = ref(false);
+let affectedRequestId = 0;
+let affectedDebounce: ReturnType<typeof setTimeout> | undefined;
 const confirmHistoryEditDialog = ref(false);
 const confirmHistoryDeleteDialog = ref(false);
 const selectedHistoryRow = ref<any | null>(null);
@@ -193,6 +269,8 @@ const filteredItems = computed(() =>
     .filter((e) => {
       if (filterStatus.value === "Set") return e.has_deductions;
       if (filterStatus.value === "Not Set") return !e.has_deductions;
+      if (filterStatus.value === "No SG") return !e.salary_grade;
+      if (filterStatus.value === "Missing IDs") return missingGovIds(e).length > 0;
       return true;
     })
     .map((e) => ({
@@ -218,6 +296,14 @@ const filteredItems = computed(() =>
         : "—",
       ewtDisp: e.deductions ? `${e.deductions.ewt_rate}%` : "—",
       status: e.has_deductions ? "Set" : "Not Set",
+      missingIds: missingGovIds(e),
+      nonDefaultEwt:
+        e.deductions && Number(e.deductions.ewt_rate) !== DEFAULT_EWT
+          ? `EWT ${Number(e.deductions.ewt_rate)}%`
+          : null,
+      nextRateLabel: e.next_rate
+        ? `New rate ${MONTH_NAMES[Number(e.next_rate.effective_date.slice(5, 7)) - 1].slice(0, 3)} ${e.next_rate.effective_date.slice(0, 4)}`
+        : null,
     })),
 );
 
@@ -226,6 +312,12 @@ const totalSet = computed(
 );
 const totalNotSet = computed(
   () => employees.value.filter((e) => !e.has_deductions).length,
+);
+const totalNoSg = computed(
+  () => employees.value.filter((e) => !e.salary_grade).length,
+);
+const totalMissingIds = computed(
+  () => employees.value.filter((e) => missingGovIds(e).length > 0).length,
 );
 
 const hasAnyHrmisOnly = computed(() =>
@@ -255,6 +347,107 @@ const preview = computed(() => {
     estimatedNet: fmt(gross - totalDeduct),
   };
 });
+
+/* ── Effective month (stored as YYYY-MM-01) ──
+   When editing an older row whose date isn't the 1st, its original date is
+   kept as long as the month isn't changed. */
+function setEffective(year: number, month: number) {
+  const orig = editingOriginalRow.value?.effective_date?.slice(0, 10);
+  if (orig && Number(orig.slice(0, 4)) === year && Number(orig.slice(5, 7)) === month) {
+    form.value.effective_date = orig;
+  } else {
+    form.value.effective_date = `${year}-${pad2(month)}-01`;
+  }
+}
+
+const effMonth = computed({
+  get: () => Number(form.value.effective_date.slice(5, 7)),
+  set: (m: number) => setEffective(effYear.value, m),
+});
+
+const effYear = computed({
+  get: () => Number(form.value.effective_date.slice(0, 4)),
+  set: (y: number) => setEffective(y, effMonth.value),
+});
+
+const effYearOptions = computed(() => {
+  const now = new Date().getFullYear();
+  const years = new Set<number>([now - 2, now - 1, now, now + 1, now + 2, effYear.value]);
+  historyRows.value.forEach((r) => years.add(Number(r.effective_date.slice(0, 4))));
+  return [...years].filter(Boolean).sort((a, b) => a - b);
+});
+
+function fmtEffective(date?: string | null): string {
+  if (!date) return "—";
+  const d = date.slice(0, 10);
+  const label = `${MONTH_NAMES[Number(d.slice(5, 7)) - 1]} ${d.slice(0, 4)}`;
+  return d.slice(8, 10) === "01" ? label : `${label} (from ${fmtDate(d)})`;
+}
+
+const effectiveLabel = computed(() => fmtEffective(form.value.effective_date));
+
+/* ── History row status: Current / Scheduled / Past ──
+   historyRows come sorted by effective_date DESC, id DESC (same as backend currentFor). */
+const currentHistoryId = computed(() => {
+  const t = todayStr();
+  return historyRows.value.find((r) => r.effective_date.slice(0, 10) <= t)?.id ?? null;
+});
+
+function historyStatus(row: HistoryRow): "current" | "scheduled" | "past" {
+  if (row.id === currentHistoryId.value) return "current";
+  return row.effective_date.slice(0, 10) > todayStr() ? "scheduled" : "past";
+}
+
+const HISTORY_STATUS_META = {
+  current: { label: "Current", color: "success" },
+  scheduled: { label: "Scheduled", color: "info" },
+  past: { label: "Past", color: "default" },
+} as const;
+
+/* Another entry already starts in the same month → probably a duplicate. */
+const sameMonthRow = computed(() =>
+  historyRows.value.find(
+    (r) =>
+      r.id !== editingHistoryId.value &&
+      r.effective_date.slice(0, 7) === form.value.effective_date.slice(0, 7),
+  ) ?? null,
+);
+
+/* ── What changes vs. the rate it replaces ──
+   Add mode: the entry in force on the chosen date. Edit mode: the row as it was. */
+const baselineRow = computed<HistoryRow | null>(() => {
+  if (editingHistoryId.value) return editingOriginalRow.value;
+  const d = form.value.effective_date;
+  return historyRows.value.find((r) => r.effective_date.slice(0, 10) <= d) ?? null;
+});
+
+const rateChanges = computed(() => {
+  const base = baselineRow.value;
+  if (!base) return [];
+  const money = (v: number, optOut = false) => (optOut && v <= 0 ? "Opted out" : fmt(v));
+  const rows: { label: string; from: string; to: string; delta: string | null }[] = [];
+  const add = (label: string, oldV: number, newV: number, show: (v: number) => string, pct = false) => {
+    if (Math.abs(oldV - newV) < 0.005) return;
+    const delta = pct && oldV > 0 ? ((newV - oldV) / oldV) * 100 : null;
+    rows.push({
+      label,
+      from: show(oldV),
+      to: show(newV),
+      delta: delta === null ? null : `${delta > 0 ? "+" : ""}${delta.toFixed(1)}%`,
+    });
+  };
+  add("Wage", Number(base.wage), Number(form.value.wage) || 0, (v) => money(v), true);
+  add("Premium rate", Math.round(Number(base.premium_percent) * 100), Math.round(Number(form.value.premium_percent) * 100), (v) => `${v}%`);
+  add("PhilHealth", Number(base.philhealth), philhealthOptIn.value ? Number(form.value.philhealth) || 0 : 0, (v) => money(v, true));
+  add("Pag-IBIG", Number(base.pag_ibig), Number(form.value.pag_ibig) || 0, (v) => money(v));
+  add("SSS", Number(base.sss), sssOptIn.value ? Number(form.value.sss) || 0 : 0, (v) => money(v, true));
+  add("EWT", Number(base.ewt_rate), Number(form.value.ewt_rate) || 0, (v) => `${v}%`);
+  return rows;
+});
+
+const affectedDraft = computed(() => affectedRuns.value.filter((r) => r.status === "draft"));
+const affectedFinalized = computed(() => affectedRuns.value.filter((r) => r.status === "finalized"));
+const runLabel = (r: AffectedRun) => `${r.payroll_no} (${MONTH_NAMES[r.period_month - 1].slice(0, 3)} ${r.period_year})`;
 
 const runOptions = computed(() =>
   payrollRuns.value.map((r) => ({
@@ -837,6 +1030,68 @@ async function handleExport() {
    API
 ───────────────────────────────────────── */
 
+async function fetchGovIds(empId: number) {
+  govLoading.value = true;
+  govErrors.value = {};
+  const blank = { sss: "", pagibig: "", philhealth: "", tin: "" };
+  govForm.value = { ...blank };
+  govOriginal.value = { ...blank };
+  try {
+    const { data } = await axios.get(`/api/gov-ids/${empId}`);
+    const ids = { ...blank };
+    for (const f of GOV_ID_FIELDS) ids[f.key] = data.data?.[f.key] ?? "";
+    govForm.value = { ...ids };
+    govOriginal.value = { ...ids };
+  } catch {
+    showAlert("error", "Failed to load government IDs.");
+  } finally {
+    govLoading.value = false;
+  }
+}
+
+function validateGovIds(): boolean {
+  const errs: Partial<Record<GovIdKey, string>> = {};
+  for (const f of GOV_ID_FIELDS) {
+    const d = (govForm.value[f.key] ?? "").replace(/\D/g, "");
+    if (d && !f.digits.includes(d.length))
+      errs[f.key] = `Must be ${f.digits.join(" or ")} digits (has ${d.length}).`;
+  }
+  govErrors.value = errs;
+  return !Object.keys(errs).length;
+}
+
+async function saveGovIds() {
+  if (!selectedEmp.value || !validateGovIds()) return;
+  govSaving.value = true;
+  try {
+    const { data } = await axios.post(`/api/gov-ids/${selectedEmp.value.emp_id}`, govForm.value);
+    const ids = { sss: "", pagibig: "", philhealth: "", tin: "" };
+    for (const f of GOV_ID_FIELDS) ids[f.key] = data.data?.[f.key] ?? "";
+    govForm.value = { ...ids };
+    govOriginal.value = { ...ids };
+    // keep the table's masked copy in sync
+    const emp = employees.value.find((e) => e.emp_id === selectedEmp.value!.emp_id);
+    if (emp) {
+      emp.gov_ids = Object.fromEntries(
+        GOV_ID_FIELDS.map((f) => {
+          const d = ids[f.key].replace(/\D/g, "");
+          return [f.key, d ? `•••• ${d.slice(-4)}` : null];
+        }),
+      ) as Record<GovIdKey, string | null>;
+    }
+    showAlert("success", data.message ?? "Government IDs saved.");
+  } catch (err: any) {
+    if (err.response?.data?.errors) {
+      govErrors.value = Object.fromEntries(
+        Object.entries(err.response.data.errors).map(([k, v]) => [k, (v as string[])[0]]),
+      );
+    }
+    showAlert("error", err.response?.data?.message ?? "Failed to save government IDs.");
+  } finally {
+    govSaving.value = false;
+  }
+}
+
 async function fetchHistory(empId: number) {
   historyLoading.value = true;
   try {
@@ -849,8 +1104,50 @@ async function fetchHistory(empId: number) {
   }
 }
 
-function startEditHistoryRow(row: any) {
+async function fetchAffectedRuns() {
+  const id = ++affectedRequestId;
+  if (!modalOpen.value || !selectedEmp.value || !form.value.effective_date) {
+    affectedRuns.value = [];
+    affectedLoading.value = false;
+    return;
+  }
+  // When editing, the range the row used to cover matters too.
+  let from = form.value.effective_date;
+  const orig = editingOriginalRow.value?.effective_date?.slice(0, 10);
+  if (editingHistoryId.value && orig && orig < from) from = orig;
+
+  affectedLoading.value = true;
+  try {
+    const { data } = await axios.get(
+      `/api/wage/${selectedEmp.value.emp_id}/affected-runs`,
+      {
+        params: {
+          effective_date: from,
+          exclude_history_id: editingHistoryId.value ?? undefined,
+        },
+      },
+    );
+    if (id !== affectedRequestId) return; // stale
+    affectedRuns.value = data.data ?? [];
+  } catch {
+    if (id === affectedRequestId) affectedRuns.value = [];
+  } finally {
+    if (id === affectedRequestId) affectedLoading.value = false;
+  }
+}
+
+watch(
+  () => [form.value.effective_date, editingHistoryId.value, modalOpen.value],
+  () => {
+    clearTimeout(affectedDebounce);
+    affectedDebounce = setTimeout(fetchAffectedRuns, 300);
+  },
+);
+onBeforeUnmount(() => clearTimeout(affectedDebounce));
+
+function startEditHistoryRow(row: HistoryRow) {
   editingHistoryId.value = row.id;
+  editingOriginalRow.value = { ...row };
   sssOptIn.value = Number(row.sss) > 0;
   philhealthOptIn.value = Number(row.philhealth) > 0;
   form.value = {
@@ -867,6 +1164,7 @@ function startEditHistoryRow(row: any) {
 
 function resetToAddMode() {
   editingHistoryId.value = null;
+  editingOriginalRow.value = null;
   sssOptIn.value = selectedEmp.value?.has_deductions
     ? Number(selectedEmp.value.deductions?.sss ?? 0) > 0
     : false;
@@ -881,7 +1179,7 @@ function resetToAddMode() {
         pag_ibig: Number(selectedEmp.value.deductions.pag_ibig),
         sss: Number(selectedEmp.value.deductions.sss),
         ewt_rate: Number(selectedEmp.value.deductions.ewt_rate),
-        effective_date: new Date().toISOString().slice(0, 10),
+        effective_date: currentMonthStart(),
       }
     : {
         ...BLANK_FORM(),
@@ -892,7 +1190,7 @@ function resetToAddMode() {
   formErrors.value = {};
 }
 
-function openHistoryDeleteConfirm(row: any) {
+function openHistoryDeleteConfirm(row: HistoryRow) {
   selectedHistoryRow.value = row;
   confirmHistoryDeleteDialog.value = true;
 }
@@ -1008,21 +1306,14 @@ async function executeSave() {
       payload,
     );
     if (!data.success) throw new Error(data.message ?? "Save failed.");
-    const idx = employees.value.findIndex(
-      (e) => e.emp_id === selectedEmp.value!.emp_id,
+    showAlert(
+      "success",
+      `New rate saved for ${selectedEmp.value.name}, effective ${effectiveLabel.value}.`,
     );
-    if (idx !== -1) {
-      const { effective_date, ...deductionFields } = payload; // NEW — drop before caching
-      employees.value[idx].deductions = {
-        ...deductionFields,
-        premium: Math.round(payload.wage * payload.premium_percent * 100) / 100,
-      };
-      employees.value[idx].has_deductions = true;
-      employees.value[idx].hrmis_wage = payload.wage;
-      employees.value[idx].has_hrmis_wage = true;
-    }
-    showAlert("success", `Deductions saved for ${selectedEmp.value.name}.`);
     modalOpen.value = false;
+    // Reload instead of patching locally — a scheduled (future) rate must
+    // not show as the current one in the table.
+    await fetchEmployees();
   } catch (err: any) {
     if (err.response?.data?.errors) {
       formErrors.value = Object.fromEntries(
@@ -1083,6 +1374,8 @@ function openEdit(item: Record<string, any>) {
   philhealthOptIn.value =
     emp.has_deductions && Number(emp.deductions?.philhealth ?? 0) > 0;
   editingHistoryId.value = null; // NEW — always opens in "add new" mode
+  editingOriginalRow.value = null;
+  affectedRuns.value = [];
   form.value = emp.deductions
     ? {
         wage: Number(emp.deductions.wage),
@@ -1091,7 +1384,7 @@ function openEdit(item: Record<string, any>) {
         pag_ibig: Number(emp.deductions.pag_ibig),
         sss: Number(emp.deductions.sss),
         ewt_rate: Number(emp.deductions.ewt_rate),
-        effective_date: new Date().toISOString().slice(0, 10),
+        effective_date: currentMonthStart(),
       }
     : {
         ...BLANK_FORM(),
@@ -1102,6 +1395,7 @@ function openEdit(item: Record<string, any>) {
   formErrors.value = {};
   historyRows.value = []; // NEW
   fetchHistory(emp.emp_id); // NEW
+  fetchGovIds(emp.emp_id);
   modalOpen.value = true;
 }
 
@@ -1141,6 +1435,15 @@ onMounted(fetchEmployees);
         <div class="d-flex gap-2">
           <VBtn
             variant="outlined"
+            color="primary"
+            prepend-icon="mdi-card-account-details-outline"
+            size="small"
+            @click="importOpen = true"
+          >
+            Import Gov IDs
+          </VBtn>
+          <VBtn
+            variant="outlined"
             color="success"
             prepend-icon="mdi-microsoft-excel"
             size="small"
@@ -1160,27 +1463,8 @@ onMounted(fetchEmployees);
         </div>
       </div>
 
-      <!-- ── Info Banner ── -->
-      <VAlert
-        type="info"
-        variant="tonal"
-        density="compact"
-        icon="mdi-information-outline"
-        class="mb-5 mt-4"
-        closable
-      >
-        <strong>PhilHealth (SG 15 and below):</strong>
-        Quarterly — enter monthly amount (min ₱500), deducted as
-        <strong>×3 on Jan, Apr, Jul, Oct</strong> (min ₱1,500/quarter). Zero on other months. &nbsp;·&nbsp;
-        <strong>PhilHealth (SG 16 and above):</strong> 5% of monthly wage, deducted every month &nbsp;·&nbsp;
-        <strong>Pag-IBIG</strong> min ₱400 (mandatory) &nbsp;·&nbsp;
-        <strong>SSS</strong> voluntary — min ₱750 if deducting &nbsp;·&nbsp;
-        <strong>Premium</strong> 5/10/15/20% of wage &nbsp;·&nbsp;
-        <strong>EWT</strong> 5% after ₱250,000 annual gross
-      </VAlert>
-
       <!-- ── Summary Cards ── -->
-      <VRow class="mb-5" dense>
+      <VRow class="mb-5 mt-3" dense>
         <VCol cols="12" sm="4">
           <VCard variant="tonal" color="primary" rounded="lg" flat>
             <VCardText class="d-flex align-center gap-3 py-4">
@@ -1232,46 +1516,64 @@ onMounted(fetchEmployees);
         </VCol>
       </VRow>
 
-      <!-- ── Toolbar: Filter Pills ── -->
+      <!-- ── Toolbar: Filter Pills + rules ── -->
       <div class="d-flex align-center flex-wrap gap-3 mb-3">
-        <div class="d-flex gap-2">
+        <div class="d-flex gap-2 flex-wrap">
           <VChip
-            v-for="opt in [
-              { label: 'All', value: 'All' },
-              { label: 'Set', value: 'Set' },
-              { label: 'Not Set', value: 'Not Set' },
-            ]"
-            :key="opt.value"
-            :color="
-              filterStatus === opt.value
-                ? opt.value === 'Set'
-                  ? 'success'
-                  : opt.value === 'Not Set'
-                    ? 'warning'
-                    : 'primary'
-                : undefined
+            v-for="opt in FILTER_OPTIONS"
+            v-show="
+              (opt.value !== 'No SG' || totalNoSg > 0) &&
+              (opt.value !== 'Missing IDs' || totalMissingIds > 0)
             "
+            :key="opt.value"
+            :color="filterStatus === opt.value ? opt.color : undefined"
             :variant="filterStatus === opt.value ? 'tonal' : 'outlined'"
             size="small"
             label
             style="cursor: pointer"
-            @click="filterStatus = opt.value as typeof filterStatus"
+            @click="filterStatus = opt.value"
           >
-            <VIcon
-              v-if="opt.value === 'Set'"
-              start
-              size="13"
-              icon="mdi-check-circle-outline"
-            />
-            <VIcon
-              v-else-if="opt.value === 'Not Set'"
-              start
-              size="13"
-              icon="mdi-alert-circle-outline"
-            />
+            <VIcon v-if="opt.icon" start size="13" :icon="opt.icon" />
             {{ opt.label }}
+            <span v-if="opt.value === 'No SG'" class="ml-1">({{ totalNoSg }})</span>
+            <span v-if="opt.value === 'Missing IDs'" class="ml-1">({{ totalMissingIds }})</span>
           </VChip>
         </div>
+        <VSpacer />
+        <VMenu location="bottom end" :close-on-content-click="false" max-width="520">
+          <template #activator="{ props }">
+            <VBtn
+              v-bind="props"
+              size="small"
+              variant="text"
+              color="info"
+              prepend-icon="mdi-information-outline"
+            >
+              Deduction rules
+            </VBtn>
+          </template>
+          <VCard rounded="lg">
+            <VCardText class="text-body-2">
+              <div class="text-caption text-medium-emphasis font-weight-medium text-uppercase mb-2">
+                Deduction rules
+              </div>
+              <ul class="pl-4 d-flex flex-column gap-1">
+                <li>
+                  <strong>PhilHealth (SG 15 and below):</strong> enter the monthly amount
+                  (min ₱500). Deducted <strong>×3 on Jan, Apr, Jul, Oct</strong>
+                  (min ₱1,500/quarter); zero on other months.
+                </li>
+                <li>
+                  <strong>PhilHealth (SG 16 and above):</strong> 5% of monthly wage, every month.
+                </li>
+                <li><strong>Pag-IBIG:</strong> min ₱400 (mandatory).</li>
+                <li><strong>SSS:</strong> voluntary — min ₱750 if deducting.</li>
+                <li><strong>Premium:</strong> 5 / 10 / 15 / 20% of wage.</li>
+                <li><strong>EWT:</strong> 5% after ₱250,000 annual gross. Only non-default rates are shown in the table.</li>
+              </ul>
+            </VCardText>
+          </VCard>
+        </VMenu>
       </div>
 
       <!-- ── HRMIS legend note ── -->
@@ -1286,7 +1588,8 @@ onMounted(fetchEmployees);
         :headers="TABLE_HEADERS"
         :items="filteredItems"
         :loading="loading"
-        :items-per-page="10"
+        :items-per-page="25"
+        :filter-keys="TABLE_FILTER_KEYS"
         searchable
         @edit="openEdit"
         @delete="openDeleteConfirm"
@@ -1314,6 +1617,46 @@ onMounted(fetchEmployees);
               <div class="text-caption text-medium-emphasis">
                 {{ item.position }}
               </div>
+              <div
+                v-if="item.nonDefaultEwt || item.nextRateLabel || item.missingIds.length"
+                class="d-flex flex-wrap gap-1 mt-1"
+              >
+                <VChip
+                  v-if="item.missingIds.length"
+                  color="error"
+                  size="x-small"
+                  variant="tonal"
+                  label
+                >
+                  <VIcon start size="11">mdi-card-account-details-outline</VIcon>
+                  No {{ item.missingIds.join(", ") }} no.
+                  <VTooltip activator="parent" location="top" max-width="280">
+                    Deducted but no member number on file. Needed for remittance reports.
+                  </VTooltip>
+                </VChip>
+                <VChip
+                  v-if="item.nextRateLabel"
+                  color="info"
+                  size="x-small"
+                  variant="tonal"
+                  label
+                >
+                  <VIcon start size="11">mdi-calendar-arrow-right</VIcon>
+                  {{ item.nextRateLabel }}
+                  <VTooltip activator="parent" location="top">
+                    {{ fmt(item.next_rate.wage) }} from {{ fmtDate(item.next_rate.effective_date) }}
+                  </VTooltip>
+                </VChip>
+                <VChip
+                  v-if="item.nonDefaultEwt"
+                  color="secondary"
+                  size="x-small"
+                  variant="tonal"
+                  label
+                >
+                  {{ item.nonDefaultEwt }}
+                </VChip>
+              </div>
             </div>
           </div>
         </template>
@@ -1321,48 +1664,21 @@ onMounted(fetchEmployees);
         <!-- Salary Grade chip -->
         <template #item.salary_grade="{ item }">
           <VChip
+            v-if="item.salary_grade"
             :color="item.salary_grade >= SG_CUTOFF ? 'purple' : 'default'"
             size="small"
             variant="tonal"
             label
           >
-            SG {{ item.salary_grade || "—" }}
+            SG {{ item.salary_grade }}
           </VChip>
-        </template>
-
-        <!-- Status chip -->
-        <template #item.status="{ item }">
-          <VChip
-            :color="item.status === 'Set' ? 'success' : 'warning'"
-            size="small"
-            variant="tonal"
-            label
-          >
-            <VIcon
-              start
-              :icon="
-                item.status === 'Set'
-                  ? 'mdi-check-circle-outline'
-                  : 'mdi-alert-circle-outline'
-              "
-              size="14"
-            />
-            {{ item.status }}
+          <VChip v-else color="error" size="small" variant="tonal" label>
+            No SG
+            <VTooltip activator="parent" location="top" max-width="280">
+              No salary grade in HRMIS. PhilHealth is treated as SG 15 and below
+              (quarterly) until a grade is set.
+            </VTooltip>
           </VChip>
-        </template>
-
-        <!-- EWT chip -->
-        <template #item.ewtDisp="{ item }">
-          <VChip
-            v-if="item.deductions"
-            color="secondary"
-            size="small"
-            variant="tonal"
-            label
-          >
-            {{ item.ewtDisp }}
-          </VChip>
-          <span v-else class="text-medium-emphasis">—</span>
         </template>
 
         <!-- Actions -->
@@ -1391,6 +1707,16 @@ onMounted(fetchEmployees);
               </template>
               <span>{{ item.wage_history_count }} wage history entries</span>
             </VTooltip>
+            <VBtn
+              v-else-if="item.status === 'Not Set'"
+              size="small"
+              variant="tonal"
+              color="warning"
+              prepend-icon="mdi-cash-plus"
+              @click.stop="openEdit(item)"
+            >
+              Set up
+            </VBtn>
             <VBtn
               v-else
               icon
@@ -1483,6 +1809,74 @@ onMounted(fetchEmployees);
           </VCard>
         </VCol>
 
+        <!-- ── Government IDs (saved separately — never adds a wage entry) ── -->
+        <VCol cols="12">
+          <VExpansionPanels variant="accordion" class="mb-1">
+            <VExpansionPanel>
+              <VExpansionPanelTitle>
+                <div class="d-flex align-center gap-2 w-100 pr-2">
+                  <VIcon icon="mdi-card-account-details-outline" size="18" />
+                  <span class="text-body-2 font-weight-medium">Government IDs</span>
+                  <VProgressCircular v-if="govLoading" indeterminate size="14" width="2" />
+                  <template v-else>
+                    <VChip
+                      v-for="f in GOV_ID_FIELDS"
+                      :key="f.key"
+                      size="x-small"
+                      :color="govOriginal[f.key] ? 'success' : undefined"
+                      :variant="govOriginal[f.key] ? 'tonal' : 'outlined'"
+                      label
+                    >
+                      <VIcon start size="10">{{ govOriginal[f.key] ? "mdi-check" : "mdi-minus" }}</VIcon>
+                      {{ f.label.replace(/ (No\.|MID No\.)$/, "") }}
+                    </VChip>
+                  </template>
+                  <VSpacer />
+                  <VChip v-if="govDirty" size="x-small" color="warning" variant="tonal" label>
+                    Unsaved
+                  </VChip>
+                </div>
+              </VExpansionPanelTitle>
+              <VExpansionPanelText>
+                <VRow dense>
+                  <VCol v-for="f in GOV_ID_FIELDS" :key="f.key" cols="12" sm="6">
+                    <VTextField
+                      v-model="govForm[f.key]"
+                      :label="f.label"
+                      :placeholder="f.placeholder"
+                      variant="outlined"
+                      density="compact"
+                      class="font-monospace"
+                      :error-messages="govErrors[f.key]"
+                      :disabled="govLoading"
+                      :hint="`${f.digits.join(' or ')} digits`"
+                      persistent-hint
+                      clearable
+                      @update:model-value="govErrors[f.key] = undefined"
+                    />
+                  </VCol>
+                  <VCol cols="12" class="d-flex align-center justify-space-between flex-wrap gap-2">
+                    <span class="text-caption text-medium-emphasis">
+                      Saved to the employee's HRMIS record (same fields as their PDS).
+                    </span>
+                    <VBtn
+                      size="small"
+                      color="primary"
+                      variant="tonal"
+                      prepend-icon="mdi-content-save-outline"
+                      :disabled="!govDirty || govLoading"
+                      :loading="govSaving"
+                      @click="saveGovIds"
+                    >
+                      Save IDs
+                    </VBtn>
+                  </VCol>
+                </VRow>
+              </VExpansionPanelText>
+            </VExpansionPanel>
+          </VExpansionPanels>
+        </VCol>
+
         <!-- ── Wage History (collapsible) ── -->
         <VCol v-if="isEditing" cols="12">
           <VExpansionPanels variant="accordion" class="mb-1">
@@ -1505,96 +1899,92 @@ onMounted(fetchEmployees);
                   color="primary"
                   class="mb-2"
                 />
-                <VTable v-else density="compact">
-                  <thead>
-                    <tr>
-                      <th>Effective</th>
-                      <th class="text-right">Wage</th>
-                      <th class="text-right">Premium</th>
-                      <th class="text-right">PhilHealth</th>
-                      <th class="text-right">Pag-IBIG</th>
-                      <th class="text-right">SSS</th>
-                      <th class="text-center">EWT</th>
-                      <th class="text-center">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr
-                      v-for="row in historyRows"
-                      :key="row.id"
-                      :class="{
-                        'bg-primary-lighten-5': editingHistoryId === row.id,
-                      }"
-                    >
-                      <td>{{ fmtDate(row.effective_date) }}</td>
-                      <td class="text-right">{{ fmt(Number(row.wage)) }}</td>
-                      <td class="text-right">
-                        {{ fmt(Number(row.premium)) }} ({{
-                          Math.round(Number(row.premium_percent) * 100)
-                        }}%)
-                      </td>
-                      <td class="text-right">
-                        {{
-                          Number(row.philhealth) > 0
-                            ? fmt(Number(row.philhealth))
-                            : "Opted out"
-                        }}
-                      </td>
-                      <td class="text-right">
-                        {{ fmt(Number(row.pag_ibig)) }}
-                      </td>
-                      <td class="text-right">
-                        {{
-                          Number(row.sss) > 0
-                            ? fmt(Number(row.sss))
-                            : "Opted out"
-                        }}
-                      </td>
-                      <td class="text-center">{{ row.ewt_rate }}%</td>
-                      <td class="text-center">
-                        <div class="d-flex align-center justify-center gap-1">
-                          <VBtn
-                            icon
-                            size="x-small"
-                            variant="text"
-                            color="primary"
-                            @click="startEditHistoryRow(row)"
-                          >
-                            <VIcon size="15">mdi-pencil-outline</VIcon>
-                          </VBtn>
-                          <VBtn
-                            icon
-                            size="x-small"
-                            variant="text"
-                            color="error"
-                            @click="openHistoryDeleteConfirm(row)"
-                          >
-                            <VIcon size="15">mdi-delete-outline</VIcon>
-                          </VBtn>
-                        </div>
-                      </td>
-                    </tr>
-                    <tr v-if="!historyRows.length">
-                      <td
-                        colspan="8"
-                        class="text-center text-medium-emphasis py-3"
-                      >
-                        No wage history entries yet.
-                      </td>
-                    </tr>
-                  </tbody>
-                </VTable>
-                <div class="d-flex justify-end mt-2">
-                  <VBtn
-                    size="small"
-                    variant="text"
-                    color="primary"
-                    prepend-icon="mdi-plus"
-                    :disabled="!editingHistoryId"
-                    @click="resetToAddMode"
+                <div
+                  v-else-if="!historyRows.length"
+                  class="text-center text-body-2 text-medium-emphasis py-3"
+                >
+                  No wage history entries yet.
+                </div>
+                <div v-else class="d-flex flex-column">
+                  <div
+                    v-for="(row, i) in historyRows"
+                    :key="row.id"
+                    class="d-flex align-start gap-3 py-2 px-2 rounded"
+                    :class="{
+                      'border-t': i > 0,
+                      'bg-primary-lighten-5': editingHistoryId === row.id,
+                    }"
                   >
-                    New Entry
-                  </VBtn>
+                    <VChip
+                      :color="HISTORY_STATUS_META[historyStatus(row)].color"
+                      :variant="historyStatus(row) === 'past' ? 'outlined' : 'tonal'"
+                      size="x-small"
+                      label
+                      class="mt-1 flex-shrink-0"
+                      style="min-width: 70px; justify-content: center"
+                    >
+                      {{ HISTORY_STATUS_META[historyStatus(row)].label }}
+                    </VChip>
+                    <div class="flex-grow-1" style="min-width: 0">
+                      <div class="d-flex align-baseline flex-wrap gap-x-3">
+                        <span class="text-body-2 font-weight-medium">
+                          {{ fmtEffective(row.effective_date) }}
+                        </span>
+                        <span class="text-body-2">
+                          {{ fmt(Number(row.wage)) }}
+                          <span class="text-medium-emphasis">
+                            + {{ fmt(Number(row.premium)) }}
+                            ({{ Math.round(Number(row.premium_percent) * 100) }}%)
+                          </span>
+                        </span>
+                      </div>
+                      <div class="d-flex flex-wrap gap-1 mt-1">
+                        <VChip size="x-small" variant="tonal" label>
+                          PhilHealth
+                          {{ Number(row.philhealth) > 0 ? fmt(Number(row.philhealth)) : "opted out" }}
+                        </VChip>
+                        <VChip size="x-small" variant="tonal" label>
+                          Pag-IBIG {{ fmt(Number(row.pag_ibig)) }}
+                        </VChip>
+                        <VChip size="x-small" variant="tonal" label>
+                          SSS {{ Number(row.sss) > 0 ? fmt(Number(row.sss)) : "opted out" }}
+                        </VChip>
+                        <VChip size="x-small" variant="tonal" label>
+                          EWT {{ Number(row.ewt_rate) }}%
+                        </VChip>
+                      </div>
+                    </div>
+                    <VMenu location="bottom end">
+                      <template #activator="{ props }">
+                        <VBtn
+                          icon
+                          size="x-small"
+                          variant="text"
+                          v-bind="props"
+                          :loading="historyDeleteLoading && selectedHistoryRow?.id === row.id"
+                        >
+                          <VIcon size="18">mdi-dots-vertical</VIcon>
+                        </VBtn>
+                      </template>
+                      <VList density="compact">
+                        <VListItem @click="startEditHistoryRow(row)">
+                          <template #prepend>
+                            <VIcon size="16" class="mr-2">mdi-pencil-outline</VIcon>
+                          </template>
+                          <VListItemTitle class="text-body-2">Correct this entry</VListItemTitle>
+                          <VListItemSubtitle class="text-caption">
+                            Fix a typo — doesn't add a new rate
+                          </VListItemSubtitle>
+                        </VListItem>
+                        <VListItem @click="openHistoryDeleteConfirm(row)">
+                          <template #prepend>
+                            <VIcon size="16" color="error" class="mr-2">mdi-delete-outline</VIcon>
+                          </template>
+                          <VListItemTitle class="text-body-2 text-error">Delete entry</VListItemTitle>
+                        </VListItem>
+                      </VList>
+                    </VMenu>
+                  </div>
                 </div>
               </VExpansionPanelText>
             </VExpansionPanel>
@@ -1609,9 +1999,22 @@ onMounted(fetchEmployees);
             icon="mdi-pencil-outline"
             class="mb-1"
           >
-            Editing existing entry effective
-            <strong>{{ fmtDate(form.effective_date) }}</strong
-            >. This may change past payroll figures that used this rate.
+            <div class="d-flex align-center justify-space-between flex-wrap gap-2">
+              <span class="text-body-2">
+                Correcting the entry for
+                <strong>{{ fmtEffective(editingOriginalRow?.effective_date) }}</strong>.
+                No new rate is added.
+              </span>
+              <VBtn
+                size="small"
+                variant="text"
+                color="warning"
+                prepend-icon="mdi-close"
+                @click="resetToAddMode"
+              >
+                Cancel correction
+              </VBtn>
+            </div>
           </VAlert>
         </VCol>
 
@@ -1633,30 +2036,83 @@ onMounted(fetchEmployees);
           </VAlert>
         </VCol>
 
-        <!-- Reset warning -->
-        <VCol v-if="isEditing" cols="12">
-          <VAlert
-            type="warning"
-            variant="tonal"
-            density="compact"
-            icon="mdi-alert-outline"
+        <!-- ── Takes effect ── -->
+        <VCol cols="12" class="mt-2">
+          <p
+            class="text-caption text-medium-emphasis font-weight-medium text-uppercase mb-0"
           >
-            <div
-              class="d-flex align-center justify-space-between flex-wrap gap-2"
-            >
-              <span class="text-body-2"
-                >Existing deductions are set for this employee.</span
-              >
+            {{ editingHistoryId ? "Entry Takes Effect" : isEditing ? "New Rate — Takes Effect" : "Takes Effect" }}
+          </p>
+          <VDivider class="mt-1 mb-3" />
+        </VCol>
+
+        <VCol cols="7" sm="4">
+          <VSelect
+            v-model="effMonth"
+            label="Month"
+            :items="MONTH_OPTIONS"
+            item-title="title"
+            item-value="value"
+            variant="outlined"
+            density="compact"
+            prepend-inner-icon="mdi-calendar-month-outline"
+            :error-messages="formErrors.effective_date"
+            hide-details="auto"
+          />
+        </VCol>
+        <VCol cols="5" sm="3">
+          <VSelect
+            v-model="effYear"
+            label="Year"
+            :items="effYearOptions"
+            variant="outlined"
+            density="compact"
+            hide-details
+          />
+        </VCol>
+        <VCol cols="12" sm="5" class="d-flex align-center">
+          <span class="text-caption text-medium-emphasis">
+            Payroll uses this rate from <strong>{{ effectiveLabel }}</strong>
+            until the next entry.
+          </span>
+        </VCol>
+
+        <!-- Same-month duplicate -->
+        <VCol v-if="sameMonthRow" cols="12">
+          <VAlert type="warning" variant="tonal" density="compact" icon="mdi-content-duplicate">
+            <div class="d-flex align-center justify-space-between flex-wrap gap-2">
+              <span class="text-body-2">
+                There's already an entry for
+                <strong>{{ fmtEffective(sameMonthRow.effective_date) }}</strong>.
+                Saving adds a second one; the newer entry wins.
+              </span>
               <VBtn
+                v-if="!editingHistoryId"
                 size="small"
-                color="error"
-                variant="outlined"
-                prepend-icon="mdi-delete-outline"
-                :loading="resetLoading"
-                @click="confirmResetDialog = true"
+                variant="text"
+                color="warning"
+                @click="startEditHistoryRow(sameMonthRow!)"
               >
-                Clear Deductions
+                Correct that entry instead
               </VBtn>
+            </div>
+          </VAlert>
+        </VCol>
+
+        <!-- Runs that already include this employee for the affected months -->
+        <VCol v-if="affectedRuns.length" cols="12">
+          <VAlert type="info" variant="tonal" density="compact" icon="mdi-file-document-alert-outline">
+            <div class="text-body-2">
+              <div v-if="affectedDraft.length">
+                <strong>Draft runs to recompute:</strong>
+                {{ affectedDraft.map(runLabel).join(", ") }}.
+                They include this employee at the old rate. Open each run and recompute after saving.
+              </div>
+              <div v-if="affectedFinalized.length" :class="{ 'mt-1': affectedDraft.length }">
+                <strong>Finalized runs (won't change):</strong>
+                {{ affectedFinalized.map(runLabel).join(", ") }}.
+                Revert a run first if its figures must change.
+              </div>
             </div>
           </VAlert>
         </VCol>
@@ -1671,7 +2127,7 @@ onMounted(fetchEmployees);
           <VDivider class="mt-1 mb-3" />
         </VCol>
 
-        <VCol cols="12" sm="4">
+        <VCol cols="12" sm="5">
           <VTextField
             v-model.number="form.wage"
             label="Monthly Wage"
@@ -1703,7 +2159,7 @@ onMounted(fetchEmployees);
           />
         </VCol>
 
-        <VCol cols="12" sm="2">
+        <VCol cols="12" sm="4">
           <VTextField
             :model-value="fmt(computedPremium)"
             label="Premium Amount"
@@ -1713,24 +2169,6 @@ onMounted(fetchEmployees);
             hint="Auto-computed."
             persistent-hint
             readonly
-          />
-        </VCol>
-
-        <VCol cols="12" sm="3">
-          <VTextField
-            v-model="form.effective_date"
-            label="Effective Date"
-            type="date"
-            variant="outlined"
-            density="compact"
-            prepend-inner-icon="mdi-calendar-outline"
-            :error-messages="formErrors.effective_date"
-            :hint="
-              isEditing
-                ? 'When the new rate takes effect'
-                : 'When this rate takes effect'
-            "
-            persistent-hint
           />
         </VCol>
 
@@ -1915,6 +2353,42 @@ onMounted(fetchEmployees);
           </VAlert>
         </VCol>
 
+        <!-- ── What changes vs. the rate it replaces ── -->
+        <VCol v-if="baselineRow" cols="12" class="mt-2">
+          <VCard variant="outlined" rounded="lg">
+            <VCardText class="py-3">
+              <p
+                class="text-caption text-medium-emphasis font-weight-medium text-uppercase mb-2"
+              >
+                {{ editingHistoryId ? "Correction" : "Changes from" }}
+                {{ editingHistoryId ? "" : fmtEffective(baselineRow.effective_date) + " rate" }}
+              </p>
+              <div v-if="!rateChanges.length" class="text-body-2 text-medium-emphasis">
+                No changes yet. Same values as the current entry.
+              </div>
+              <div
+                v-for="c in rateChanges"
+                :key="c.label"
+                class="d-flex align-center flex-wrap gap-2 text-body-2 py-1"
+              >
+                <span class="text-medium-emphasis" style="min-width: 110px">{{ c.label }}</span>
+                <span class="text-decoration-line-through text-medium-emphasis">{{ c.from }}</span>
+                <VIcon size="14">mdi-arrow-right</VIcon>
+                <strong>{{ c.to }}</strong>
+                <VChip
+                  v-if="c.delta"
+                  size="x-small"
+                  :color="c.delta.startsWith('+') ? 'success' : 'error'"
+                  variant="tonal"
+                  label
+                >
+                  {{ c.delta }}
+                </VChip>
+              </div>
+            </VCardText>
+          </VCard>
+        </VCol>
+
         <!-- ── Preview ── -->
         <VCol v-if="preview" cols="12" class="mt-2">
           <VCard variant="tonal" color="success" rounded="lg" flat>
@@ -1984,8 +2458,25 @@ onMounted(fetchEmployees);
             </VCardText>
           </VCard>
         </VCol>
+
+        <!-- Clear current deductions (moved out of the top banner) -->
+        <VCol v-if="isEditing && !editingHistoryId" cols="12" class="d-flex justify-end mt-1">
+          <VBtn
+            size="small"
+            variant="text"
+            color="error"
+            prepend-icon="mdi-delete-outline"
+            :loading="resetLoading"
+            @click="confirmResetDialog = true"
+          >
+            Clear current deductions…
+          </VBtn>
+        </VCol>
       </VRow>
     </BaseModal>
+
+    <!-- ── Import Government IDs ── -->
+    <GovIdImportDialog v-model="importOpen" @imported="fetchEmployees" />
 
     <!-- ── Save Confirmation Dialog ── -->
     <VDialog v-model="confirmSaveDialog" max-width="420" persistent>
@@ -1997,7 +2488,7 @@ onMounted(fetchEmployees);
             </VAvatar>
             <div>
               <div class="text-body-1 font-weight-medium">
-                {{ isEditing ? "Overwrite Deductions?" : "Save Deductions?" }}
+                {{ isEditing ? "Save New Rate?" : "Save Deductions?" }}
               </div>
               <div class="text-caption text-medium-emphasis">
                 {{ selectedEmp?.name }}
@@ -2006,15 +2497,21 @@ onMounted(fetchEmployees);
           </div>
           <p class="text-body-2 text-medium-emphasis mb-0">
             <span v-if="isEditing">
-              You are about to set a
-              <strong class="text-high-emphasis">new wage rate</strong> for
+              This adds a
+              <strong class="text-high-emphasis">new rate</strong> for
               <strong class="text-high-emphasis">{{ selectedEmp?.name }}</strong
               >, effective
-              <strong class="text-high-emphasis">{{
-                form.effective_date
-              }}</strong
-              >. Past payroll runs are not affected — only payroll periods on or
-              after this date will use the new rate.
+              <strong class="text-high-emphasis">{{ effectiveLabel }}</strong>.
+              Earlier entries are kept as history.
+              <span v-if="rateChanges.length" class="d-block mt-2">
+                <span v-for="c in rateChanges" :key="c.label" class="d-block">
+                  • {{ c.label }}: {{ c.from }} → <strong class="text-high-emphasis">{{ c.to }}</strong>
+                  <span v-if="c.delta"> ({{ c.delta }})</span>
+                </span>
+              </span>
+              <span v-if="affectedDraft.length" class="d-block mt-2 text-warning">
+                Recompute after saving: {{ affectedDraft.map(runLabel).join(", ") }}.
+              </span>
             </span>
             <span v-else>
               Save deductions for
@@ -2033,7 +2530,7 @@ onMounted(fetchEmployees);
             @click="executeSave"
           >
             <VIcon start size="16">mdi-content-save-outline</VIcon>
-            {{ isEditing ? "Yes, Overwrite" : "Yes, Save" }}
+            Yes, Save
           </VBtn>
         </VCardActions>
       </VCard>

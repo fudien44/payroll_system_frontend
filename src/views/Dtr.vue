@@ -78,7 +78,8 @@ interface AttendanceDay {
   is_suspension: boolean;
   suspension_label: string | null;
   // Schedule fields returned by the backend
-  is_rest_day: boolean;
+  is_rest_day: boolean;   // CMP rest day — Friday by default, per section/employee rule otherwise
+  rest_day_dow?: number;  // ISO weekday of this employee's CMP rest day (1 = Mon … 5 = Fri)
   is_contract_break: boolean;
   contract_break_label: string | null;
   contract_break_resumption: string | null;
@@ -573,9 +574,20 @@ function armStaleTimer() {
   }, STALE_TIMEOUT_MS);
 }
 
-// Period selector inside Save DTR dialog — defaults to preceding month
+// Earliest date a period can be saved — mirrors backend DtrPeriodResolver:
+//   December → Dec 16 (period is Dec 1–15 only; Dec 16–31 goes to January)
+//   every other month (incl. merged January) → 1st of the following month
+function earliestSaveDate(month: number, year: number): Date {
+  return month === 12 ? new Date(year, 11, 16) : new Date(year, month, 1);
+}
+
+// Period selector inside Save DTR dialog — defaults to the most recent
+// period that can be saved: December from Dec 16, else the preceding month.
 function getDefaultSaveDtrPeriod() {
   const now = new Date();
+  if (now.getMonth() === 11 && now.getDate() >= 16) {
+    return { month: 12, year: now.getFullYear() };
+  }
   return {
     month: now.getMonth() === 0 ? 12 : now.getMonth(),
     year: now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear(),
@@ -654,11 +666,19 @@ const modalTitle = computed(() => {
   return `DTR — ${selectedEmp.value.full_name} — ${dtrData.value.period_label}`;
 });
 
+// "Complete" = today is on/after the period's earliest save date
+// (Dec 16 for December — see earliestSaveDate()).
 const isMonthComplete = computed(() => {
-  const lastDay = new Date(saveDtrYear.value, saveDtrMonth.value, 0); // day 0 = last day of prev month
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  return lastDay < today;
+  return today >= earliestSaveDate(saveDtrMonth.value, saveDtrYear.value);
+});
+
+const notCompleteMessage = computed(() => {
+  if (saveDtrMonth.value === 12) {
+    return `December ${saveDtrYear.value} (Dec 1–15) can be saved starting Dec 16. Dec 16–31 is saved with January.`;
+  }
+  return `${saveDtrLabel.value} is not yet complete — DTR can only be saved after the month ends.`;
 });
 
 const canSaveDtr = computed(
@@ -678,7 +698,7 @@ const cooldownLabel = computed(() => {
 const saveDtrDisabledReason = computed(() => {
   if (savingDtr.value) return null;
   if (!isMonthComplete.value) {
-    return `${saveDtrLabel.value} is not yet complete — DTR can only be saved after the month ends.`;
+    return notCompleteMessage.value;
   }
   if (cooldownActive.value) {
     return `Save All DTRs is on cooldown. ${cooldownLabel.value}. Section and individual saves are still available.`;
@@ -2070,7 +2090,7 @@ onUnmounted(() => {
                         <td />
                       </template>
 
-                      <!-- ── Compressed Friday (Rest Day) ── -->
+                      <!-- ── Compressed-week Rest Day (Fri by default, or per rest-day rule) ── -->
                       <template v-else-if="item.row.is_rest_day">
                         <td
                           colspan="5"
@@ -2655,8 +2675,7 @@ onUnmounted(() => {
               class="mb-3"
               icon="mdi-calendar-alert"
             >
-              {{ saveDtrLabel }} is not yet complete. DTR can only be saved
-              after the month has fully ended.
+              {{ notCompleteMessage }}
             </VAlert>
 
             <p class="text-caption text-medium-emphasis">

@@ -15,6 +15,7 @@ const props = defineProps<{
   errorMessages?: string | string[]
   isHalfDay?:     boolean                                  
   carryOverRange?: { from: string; to: string } | null      
+  userId?:        number | null   // when set, preview uses this employee's schedule (exemptions + CMP rest day)
 }>()
 const isReadOnlyType = computed(() => props.type === 'contract_break')
 const emit = defineEmits<{
@@ -35,6 +36,7 @@ const isDragging       = ref(false)
 const dragStart        = ref<string | null>(null)
 const dragEnd          = ref<string | null>(null)
 const weekScheduleMap  = ref<Record<string, { is_compressed: boolean }>>({})
+const employeeDayMap   = ref<Record<string, { is_compressed_workday: boolean }> | null>(null)
 
 const DAY_NAMES   = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
 const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December']
@@ -130,7 +132,7 @@ const rangeSummary = computed(() => {
     const iso = toISODate(cursor)
     days++
     const dow = cursor.getDay()
-    if (isCompressedDate(iso) && dow >= 1 && dow <= 4) compressedMins += 120
+    if (isCompressedWorkday(iso, dow)) compressedMins += 120
     cursor.setDate(cursor.getDate() + 1)
   }
 
@@ -141,6 +143,19 @@ const rangeSummary = computed(() => {
    WEEK SCHEDULE (compressed week lookup)
 ───────────────────────────────────────── */
 async function fetchWeekSchedules() {
+  // Employee-specific schedule (exemptions + CMP rest day) when we know who this is
+  employeeDayMap.value = null
+  if (props.userId) {
+    try {
+      const { data } = await axios.get('/api/calendar/rest-days/employee-days', {
+        params: { user_id: props.userId, year: props.periodYear, month: props.periodMonth },
+      })
+      employeeDayMap.value = data.data ?? null
+    } catch {
+      // fall back to the global week schedule below
+    }
+  }
+
   try {
     const { data } = await axios.get('/api/week-schedules', {
       params: { year: props.periodYear, month: props.periodMonth },
@@ -162,6 +177,13 @@ function mondayOf(dateStr: string): string {
 
 function isCompressedDate(iso: string): boolean {
   return weekScheduleMap.value[mondayOf(iso)]?.is_compressed ?? false
+}
+
+// Compressed WORKDAY (rest day excluded) — mirrors the backend's 120-min offset rule
+function isCompressedWorkday(iso: string, dow: number): boolean {
+  const emp = employeeDayMap.value?.[iso]
+  if (emp) return emp.is_compressed_workday
+  return isCompressedDate(iso) && dow >= 1 && dow <= 4 // legacy: Friday rest day
 }
 
 /* ─────────────────────────────────────────

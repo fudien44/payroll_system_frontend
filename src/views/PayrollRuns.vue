@@ -2,6 +2,7 @@
 import BaseAlert from "@/components/base/BaseAlert.vue";
 import BaseModal from "@/components/base/BaseModal.vue";
 import BaseTable from "@/components/base/BaseTable.vue";
+import EmployeeLookupDialog from "@/components/payroll/EmployeeLookupDialog.vue";
 import axios from "@axios";
 import { useRouter } from "vue-router";
 
@@ -29,6 +30,7 @@ interface PayrollRun {
   division_id: number;
   division_name: string;
   section_name: string | null; // NEW: backend already returns this, type was just missing it
+  section_names?: string[]; // array form of section_name (index endpoint)
   fund_cluster: string;
   charging_labels?: string[];
   saa_no: string | null;
@@ -52,6 +54,23 @@ interface Signatory {
 
 type DocType = "payroll_sheet" | "ors" | "dv";
 
+interface RosterRunRef {
+  id: number;
+  payroll_no: string;
+  status: "draft" | "finalized";
+}
+
+interface RosterSection {
+  section_id: number;
+  section_name: string;
+  employees: {
+    emp_id: number;
+    name: string;
+    position: string;
+    runs: RosterRunRef[];
+  }[];
+}
+
 /* ─────────────────────────────────────────
    CONSTANTS
 ───────────────────────────────────────── */
@@ -71,8 +90,7 @@ const MONTH_NAMES = [
 ];
 
 const TABLE_HEADERS = [
-  { title: "Payroll No.", key: "payroll_no", sortable: true },
-  { title: "Period", key: "period", sortable: true },
+  { title: "Payroll / Period", key: "payroll_no", sortable: true },
   { title: "Section / Division", key: "division_name", sortable: true },
   { title: "Fund Cluster", key: "fund_cluster", sortable: false },
   {
@@ -82,12 +100,11 @@ const TABLE_HEADERS = [
     align: "center" as const,
   },
   {
-    title: "Total Net Pay",
+    title: "Net Pay",
     key: "netPayDisp",
     sortable: false,
     align: "end" as const,
   },
-  { title: "Status", key: "status", sortable: true },
   {
     title: "Actions",
     key: "actions",
@@ -134,6 +151,13 @@ const alertVisible = ref(false);
 const alertMessage = ref("");
 const alertType = ref<AlertType>("success");
 
+/* ── Employee lookup + create-run roster preview ── */
+const lookupOpen = ref(false);
+const roster = ref<RosterSection[]>([]);
+const rosterLoading = ref(false);
+const rosterError = ref("");
+let rosterRequestId = 0;
+
 const confirmDeleteDialog = ref(false);
 const deleteTarget = ref<PayrollRun | null>(null);
 const deleteLoading = ref(false);
@@ -169,6 +193,10 @@ const filteredItems = computed(() =>
       period: `${MONTH_NAMES[r.period_month - 1]} ${r.period_year}`,
       netPayDisp: fmt(r.total_net_pay),
       chargingText: (r.charging_labels ?? []).join(", "),
+      fundClusterList: (r.charging_labels?.length
+        ? r.charging_labels
+        : [r.fund_cluster]
+      ).filter(Boolean),
     })),
 );
 
@@ -221,6 +249,61 @@ watch(
     }
     form.value.fund_clusters = next;
   },
+);
+
+// Roster preview: who is in the selected sections, and are they already in a run this period?
+async function fetchRoster() {
+  const { division_id, section_ids, period_month, period_year } = form.value;
+  const id = ++rosterRequestId;
+  rosterError.value = "";
+  if (!modalOpen.value || !division_id || !section_ids.length) {
+    roster.value = [];
+    rosterLoading.value = false;
+    return;
+  }
+  rosterLoading.value = true;
+  try {
+    const { data } = await axios.get("/api/payroll-run/lookup/section-roster", {
+      params: {
+        division_id,
+        section_ids,
+        month: period_month,
+        year: period_year,
+      },
+    });
+    if (id !== rosterRequestId) return; // stale
+    roster.value = data.data ?? [];
+  } catch {
+    if (id !== rosterRequestId) return;
+    roster.value = [];
+    rosterError.value = "Failed to load employees for the selected sections.";
+  } finally {
+    if (id === rosterRequestId) rosterLoading.value = false;
+  }
+}
+
+let rosterDebounce: ReturnType<typeof setTimeout> | undefined;
+watch(
+  () => [
+    form.value.section_ids.join(","),
+    form.value.period_month,
+    form.value.period_year,
+  ],
+  () => {
+    clearTimeout(rosterDebounce);
+    rosterDebounce = setTimeout(fetchRoster, 300);
+  },
+);
+onBeforeUnmount(() => clearTimeout(rosterDebounce));
+
+const rosterTotal = computed(() =>
+  roster.value.reduce((n, s) => n + s.employees.length, 0),
+);
+const rosterInOtherRuns = computed(() =>
+  roster.value.reduce(
+    (n, s) => n + s.employees.filter((e) => e.runs.length).length,
+    0,
+  ),
 );
 
 watch(
@@ -590,6 +673,8 @@ async function executeDelete() {
 function openCreate() {
   form.value = BLANK_FORM();
   formErrors.value = {};
+  roster.value = [];
+  rosterError.value = "";
   modalOpen.value = true;
 }
 
@@ -631,9 +716,19 @@ onMounted(() => {
             official payroll documents from finalized runs.
           </p>
         </div>
-        <VBtn color="primary" prepend-icon="mdi-plus" @click="openCreate">
-          New Payroll Run
-        </VBtn>
+        <div class="d-flex align-center gap-2">
+          <VBtn
+            color="primary"
+            variant="outlined"
+            prepend-icon="mdi-account-search-outline"
+            @click="lookupOpen = true"
+          >
+            Find Employee
+          </VBtn>
+          <VBtn color="primary" prepend-icon="mdi-plus" @click="openCreate">
+            New Payroll Run
+          </VBtn>
+        </div>
       </div>
 
       <!-- ── Summary Cards ── -->
@@ -721,22 +816,35 @@ onMounted(() => {
         @edit="openDetail"
         @delete="openDeleteConfirm"
       >
-        <!-- Payroll No -->
+        <!-- Payroll No + Period + Status -->
         <template #item.payroll_no="{ item }">
-          <span class="text-body-2 font-weight-medium font-monospace">{{
-            item.payroll_no
-          }}</span>
-        </template>
-
-        <!-- Period -->
-        <template #item.period="{ item }">
-          <div class="d-flex align-center gap-2">
-            <VIcon
-              icon="mdi-calendar-month-outline"
-              size="15"
-              class="text-medium-emphasis"
-            />
-            <span class="text-body-2">{{ item.period }}</span>
+          <div class="py-2" style="white-space: nowrap">
+            <div class="d-flex align-center gap-2">
+              <span class="text-body-2 font-weight-medium font-monospace">{{
+                item.payroll_no
+              }}</span>
+              <VChip
+                :color="item.status === 'finalized' ? 'success' : 'warning'"
+                size="x-small"
+                variant="tonal"
+                label
+              >
+                <VIcon
+                  start
+                  :icon="
+                    item.status === 'finalized'
+                      ? 'mdi-check-circle-outline'
+                      : 'mdi-pencil-outline'
+                  "
+                  size="12"
+                />
+                {{ item.status === "finalized" ? "Finalized" : "Draft" }}
+              </VChip>
+            </div>
+            <div class="d-flex align-center gap-1 text-caption text-medium-emphasis mt-1">
+              <VIcon icon="mdi-calendar-month-outline" size="13" />
+              {{ item.period }}
+            </div>
           </div>
         </template>
 
@@ -744,16 +852,54 @@ onMounted(() => {
         <template #item.division_name="{ item }">
           <div class="d-flex align-center gap-2">
             <VIcon icon="mdi-domain" size="15" class="text-medium-emphasis" />
-            <div>
-              <div v-if="item.section_name" class="text-body-2">
-                {{ item.section_name }}
+            <div style="min-width: 0">
+              <div
+                v-if="item.section_names?.length"
+                class="d-flex align-center gap-2 flex-nowrap"
+              >
+                <span class="text-body-2 text-truncate" style="max-width: 260px">
+                  {{ item.section_names[0] }}
+                  <VTooltip activator="parent" location="top" max-width="420">
+                    {{ item.section_names[0] }}
+                  </VTooltip>
+                </span>
+                <VChip
+                  v-if="item.section_names.length > 1"
+                  size="x-small"
+                  variant="tonal"
+                  color="primary"
+                  label
+                  class="flex-shrink-0"
+                >
+                  +{{ item.section_names.length - 1 }} more
+                  <VTooltip activator="parent" location="top" max-width="420">
+                    <div
+                      v-for="name in item.section_names"
+                      :key="name"
+                      class="text-caption"
+                    >
+                      • {{ name }}
+                    </div>
+                  </VTooltip>
+                </VChip>
               </div>
               <div
-                class="d-flex align-center gap-1 text-caption text-medium-emphasis"
-                :class="{ 'text-body-2': !item.section_name }"
+                v-else-if="item.section_name"
+                class="text-body-2 text-truncate"
+                style="max-width: 300px"
+              >
+                {{ item.section_name }}
+                <VTooltip activator="parent" location="top" max-width="420">
+                  {{ item.section_name }}
+                </VTooltip>
+              </div>
+              <div
+                class="d-flex align-center gap-1 text-caption text-medium-emphasis text-truncate"
+                style="max-width: 300px"
+                :class="{ 'text-body-2': !item.section_name && !item.section_names?.length }"
               >
                 <VIcon
-                  v-if="item.section_name"
+                  v-if="item.section_name || item.section_names?.length"
                   icon="mdi-subdirectory-arrow-right"
                   size="11"
                 />
@@ -763,40 +909,44 @@ onMounted(() => {
           </div>
         </template>
 
+        <!-- Fund Cluster: first chip + "+N" -->
         <template #item.fund_cluster="{ item }">
-        <div class="d-flex flex-wrap gap-1">
-          <VChip
-            v-for="fc in (item.charging_labels?.length ? item.charging_labels : [item.fund_cluster])"
-            :key="fc" size="x-small" variant="tonal" label
-          >{{ fc || "—" }}</VChip>
-        </div>
-      </template>
+          <div class="d-flex align-center gap-1 flex-nowrap">
+            <VChip
+              size="x-small"
+              variant="tonal"
+              label
+              class="text-truncate"
+              style="max-width: 170px"
+            >
+              {{ item.fundClusterList[0] || "—" }}
+            </VChip>
+            <VChip
+              v-if="item.fundClusterList.length > 1"
+              size="x-small"
+              variant="tonal"
+              color="primary"
+              label
+              class="flex-shrink-0"
+            >
+              +{{ item.fundClusterList.length - 1 }}
+              <VTooltip activator="parent" location="top" max-width="360">
+                <div
+                  v-for="fc in item.fundClusterList"
+                  :key="fc"
+                  class="text-caption"
+                >
+                  • {{ fc }}
+                </div>
+              </VTooltip>
+            </VChip>
+          </div>
+        </template>
 
         <!-- Employee count -->
         <template #item.employee_count="{ item }">
           <VChip color="primary" size="small" variant="tonal" label>
             {{ item.employee_count }}
-          </VChip>
-        </template>
-
-        <!-- Status -->
-        <template #item.status="{ item }">
-          <VChip
-            :color="item.status === 'finalized' ? 'success' : 'warning'"
-            size="small"
-            variant="tonal"
-            label
-          >
-            <VIcon
-              start
-              :icon="
-                item.status === 'finalized'
-                  ? 'mdi-check-circle-outline'
-                  : 'mdi-pencil-outline'
-              "
-              size="14"
-            />
-            {{ item.status === "finalized" ? "Finalized" : "Draft" }}
           </VChip>
         </template>
 
@@ -887,7 +1037,7 @@ onMounted(() => {
     <BaseModal
       v-model="modalOpen"
       title="New Payroll Run"
-      width="560"
+      width="620"
       :persistent="true"
       :loading="modalLoading"
       confirm-text="Create Payroll Run"
@@ -1000,6 +1150,115 @@ onMounted(() => {
           />
         </VCol>
 
+        <!-- Roster preview -->
+        <VCol v-if="form.section_ids.length" cols="12" class="mt-2">
+          <VCard variant="outlined" rounded="lg">
+            <div class="d-flex align-center flex-wrap gap-2 px-4 py-2">
+              <VIcon icon="mdi-account-multiple-outline" size="18" class="text-medium-emphasis" />
+              <span class="text-body-2 font-weight-medium">
+                Employees in selected sections
+              </span>
+              <VProgressCircular v-if="rosterLoading" indeterminate size="14" width="2" />
+              <VSpacer />
+              <template v-if="!rosterLoading && !rosterError">
+                <VChip size="x-small" color="primary" variant="tonal" label>
+                  {{ rosterTotal }} employee{{ rosterTotal === 1 ? "" : "s" }}
+                </VChip>
+                <VChip
+                  v-if="rosterInOtherRuns"
+                  size="x-small"
+                  color="warning"
+                  variant="tonal"
+                  label
+                >
+                  {{ rosterInOtherRuns }} already in a run
+                </VChip>
+              </template>
+            </div>
+
+            <VDivider />
+
+            <VAlert
+              v-if="rosterError"
+              type="error"
+              variant="tonal"
+              density="compact"
+              class="ma-3 text-body-2"
+            >
+              {{ rosterError }}
+            </VAlert>
+
+            <VExpansionPanels
+              v-else-if="roster.length"
+              variant="accordion"
+              flat
+              multiple
+              style="max-height: 280px; overflow-y: auto"
+            >
+              <VExpansionPanel v-for="sec in roster" :key="sec.section_id">
+                <VExpansionPanelTitle class="py-2" style="min-height: 40px">
+                  <div class="d-flex align-center gap-2 w-100 pr-2">
+                    <span class="text-body-2 text-truncate">{{ sec.section_name }}</span>
+                    <VSpacer />
+                    <VChip size="x-small" variant="tonal" label class="flex-shrink-0">
+                      {{ sec.employees.length }}
+                    </VChip>
+                    <VChip
+                      v-if="sec.employees.some((e) => e.runs.length)"
+                      size="x-small"
+                      color="warning"
+                      variant="tonal"
+                      label
+                      class="flex-shrink-0"
+                    >
+                      {{ sec.employees.filter((e) => e.runs.length).length }} in run
+                    </VChip>
+                  </div>
+                </VExpansionPanelTitle>
+                <VExpansionPanelText>
+                  <div
+                    v-if="!sec.employees.length"
+                    class="text-caption text-medium-emphasis py-1"
+                  >
+                    No active JO employees in this section.
+                  </div>
+                  <div
+                    v-for="emp in sec.employees"
+                    :key="emp.emp_id"
+                    class="d-flex align-center justify-space-between gap-2 py-1"
+                  >
+                    <div style="min-width: 0">
+                      <div class="text-body-2 text-truncate">{{ emp.name }}</div>
+                      <div class="text-caption text-medium-emphasis text-truncate">
+                        {{ emp.position }}
+                      </div>
+                    </div>
+                    <div class="d-flex flex-wrap justify-end gap-1 flex-shrink-0">
+                      <VChip
+                        v-for="run in emp.runs"
+                        :key="run.id"
+                        :color="run.status === 'finalized' ? 'success' : 'warning'"
+                        size="x-small"
+                        variant="tonal"
+                        label
+                      >
+                        {{ run.payroll_no }} · {{ run.status === "finalized" ? "Finalized" : "Draft" }}
+                      </VChip>
+                    </div>
+                  </div>
+                </VExpansionPanelText>
+              </VExpansionPanel>
+            </VExpansionPanels>
+
+            <div
+              v-else-if="!rosterLoading"
+              class="text-caption text-medium-emphasis px-4 py-3"
+            >
+              No employees found.
+            </div>
+          </VCard>
+        </VCol>
+
         <!-- Fund Cluster per Section -->
         <VCol cols="12" class="mt-3">
           <p
@@ -1102,6 +1361,9 @@ onMounted(() => {
         </VCol>
       </VRow>
     </BaseModal>
+
+    <!-- ── Employee Lookup ── -->
+    <EmployeeLookupDialog v-model="lookupOpen" />
 
     <!-- ── Delete Confirmation ── -->
     <VDialog v-model="confirmDeleteDialog" max-width="420" persistent>
